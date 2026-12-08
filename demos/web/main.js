@@ -316,7 +316,7 @@ function frameLoop(now = 0) {
   rateText.textContent = averageMs ? `${averageMs.toFixed(1)} ms` : "–";
   colorsStatus.hidden = !engine.model || paletteSize() == null;
   colorsText.textContent = engine.quantize || colorsInUse == null
-    ? "free"
+    ? "(learning)"
     : colorsInUse + (backgroundTakesColor() ? 1 : 0);
   updateControls();
 }
