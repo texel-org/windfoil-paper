@@ -33,8 +33,8 @@ export class LoopModel {
     );
   }
 
-  harden() {
-    this.style.harden?.();
+  harden(on = true) {
+    this.style.harden?.(on);
   }
 
   decode() {

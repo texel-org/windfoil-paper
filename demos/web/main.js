@@ -33,9 +33,13 @@ const stepText = document.querySelector("#step");
 const psnrText = document.querySelector("#psnr");
 const lossText = document.querySelector("#loss");
 const rateText = document.querySelector("#rate");
+const colorsStatus = document.querySelector("#colors-status");
+const colorsText = document.querySelector("#colors");
 const errorText = document.querySelector("#error");
 
 const MAX_COUNT = 100_000;
+const QUANTIZE_STEP = 500;
+const MAX_STEPS = 1500;
 // Under "auto", each blend gets its natural backdrop.
 const AUTO_BACKGROUND = {
   "src-over": "mean",
@@ -68,6 +72,7 @@ let lastPreview = -Infinity;
 // can resample it.
 let inputImage = null;
 let live = false;
+let colorsInUse = null;
 let cameraSource = false;
 let videoTime = -1;
 let sourceGeneration = 0;
@@ -104,11 +109,23 @@ function presetControls() {
 
 const shapeCount = () => integerParam(countInput.value, 1, MAX_COUNT, 256);
 
+function backgroundChoice() {
+  return backgroundSelect.value === "auto"
+    ? AUTO_BACKGROUND[blendSelect.value]
+    : backgroundSelect.value;
+}
+
+// The image-mean backdrop is a color of its own, so it takes one palette slot.
+const backgroundTakesColor = () => backgroundChoice() === "mean";
+
+// Palette entries for the shapes, or null when the color count is unlimited.
+function paletteSize() {
+  const total = Number(colorCountSelect.value);
+  return total > 1 ? Math.max(1, total - (backgroundTakesColor() ? 1 : 0)) : null;
+}
+
 function backgroundColor() {
-  const choice =
-    backgroundSelect.value === "auto"
-      ? AUTO_BACKGROUND[blendSelect.value]
-      : backgroundSelect.value;
+  const choice = backgroundChoice();
   return { mean: targetMean, white: [1, 1, 1], black: [0, 0, 0] }[choice];
 }
 
@@ -278,6 +295,7 @@ function frameLoop(now = 0) {
   lastPreview = now;
   const snapshot = engine.snapshot();
   if (snapshot) {
+    colorsInUse = snapshot.colorsInUse;
     rendering = true;
     const generation = engine.generation;
     const isCurrent = () => generation === engine.generation && !!engine.target;
@@ -296,11 +314,15 @@ function frameLoop(now = 0) {
   lossText.textContent = loss == null ? "–" : loss.toExponential(3);
   psnrText.textContent = loss > 0 ? `${(-10 * Math.log10(loss)).toFixed(2)} dB` : "–";
   rateText.textContent = averageMs ? `${averageMs.toFixed(1)} ms` : "–";
+  colorsStatus.hidden = !engine.model || paletteSize() == null;
+  colorsText.textContent = engine.quantize || colorsInUse == null
+    ? "free"
+    : colorsInUse + (backgroundTakesColor() ? 1 : 0);
   updateControls();
 }
 
 async function downloadScene(format) {
-  const snapshot = engine.snapshot(format === "svg");
+  const snapshot = engine.snapshot(format === "svg", true);
   if (!snapshot || downloading) return;
   downloading = true;
   updateControls();
@@ -421,12 +443,15 @@ async function main() {
         seed: seed++,
         target: engine.target,
         background: engine.background,
-        colorCount: Number(colorCountSelect.value),
+        colorCount: paletteSize() ?? 1,
+        quantizeAfter: paletteSize() == null ? 0 : QUANTIZE_STEP,
         opaque: !alphaCheckbox.checked,
         learnBlur: learnBlurCheckbox.checked,
         lrScale: blendSelect.value === "src-over" ? 1 : 0.25,
       }),
     settings: () => ({ s: [1, 1], bg: engine.background }),
+    // A live camera keeps tracking; a still image stops (play resumes it).
+    maxSteps: () => (live ? Infinity : MAX_STEPS),
     onFrame: () => {
       dirty = true;
     },

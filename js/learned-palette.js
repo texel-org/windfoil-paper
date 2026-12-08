@@ -52,9 +52,11 @@ function hueColor(i, count) {
 // Corner logits whose softmax decodes (near) rgb, via trilinear cube weights.
 // A zero floor writes exact logits (zero corners pinned deep) — used for fixed
 // palettes, where mobility is irrelevant because the entries never train.
-function writeCornerLogits(palette, j, rgb, floor = WEIGHT_FLOOR) {
-  const r = clamp01(rgb[0]), g = clamp01(rgb[1]), b = clamp01(rgb[2]);
+function writeCornerLogits(palette, j, rgb, floor = WEIGHT_FLOOR, exact = false) {
   const norm = 1 + CORNERS * floor;
+  // exact pre-compensates the floor's pull toward gray so the entry decodes to rgb.
+  const unfloor = (v) => clamp01(exact ? v * norm - 4 * floor : v);
+  const r = unfloor(rgb[0]), g = unfloor(rgb[1]), b = unfloor(rgb[2]);
   for (let k = 0; k < CORNERS; k++) {
     const t = (k & 1 ? r : 1 - r) * (k & 2 ? g : 1 - g) * (k & 4 ? b : 1 - b);
     palette[j * CORNERS + k] =
@@ -103,10 +105,14 @@ export function learnedPaletteStyle({
   assignLr = 0.05,
   paletteLr = 0.02,
   fidelity = 0,
+  // Train against the hard decode with each shape's entry locked: only opacity, palette and geometry train.
+  straightThrough = false,
+  // 'hues' (uninformed spread) or 'kmeans' (clustered from the shapes' initial colors).
+  paletteInit = "hues",
 } = {}) {
   const fixed = Array.isArray(fixedColors) && fixedColors.length > 0;
   if (fixed) count = fixedColors.length;
-  if (!Number.isInteger(count) || count < (fixed ? 1 : 2)) {
+  if (!Number.isInteger(count) || count < (fixed || paletteInit === "kmeans" ? 1 : 2)) {
     throw new Error(
       fixed
         ? "--colors needs at least one color"
@@ -116,7 +122,7 @@ export function learnedPaletteStyle({
   const anchors = opaque ? count : count + 1; // per-shape softmax width
   const TRANSPARENT = count; // valid only when !opaque
   const a = new Float64Array(anchors); // per-shape assignment scratch
-  let hard = false;
+  let hard = straightThrough;
   // Optional palette-fidelity regularizer: pull each learned color toward the
   // perceptual (OKLab) centroid of the target colors of the shapes assigned to
   // it, so the palette drifts toward the image's actual colors instead of the
@@ -174,22 +180,31 @@ export function learnedPaletteStyle({
     // shape toward whichever starting hue is nearest its local target color.
     // That breaks symmetry so entries specialize instead of all collapsing to
     // the mean color; the palette colors are still discovered, not seeded.
-    init(colors) {
+    init(colors, alphas = null) {
       const n = colors.length;
       const palette = new Float32Array(count * CORNERS);
       const hues = [];
+      const clustered = !fixed && paletteInit === "kmeans"
+        ? kmeans(colors.filter(Boolean), count, mulberry32(seed ^ 0x9e3779b9))
+        : null;
       for (let j = 0; j < count; j++) {
-        const rgb = fixed ? fixedColors[j] : hueColor(j, count);
+        const rgb = fixed ? fixedColors[j] : clustered ? clustered[j] : hueColor(j, count);
         hues.push(rgb);
-        writeCornerLogits(palette, j, rgb, fixed ? 0 : WEIGHT_FLOOR);
+        writeCornerLogits(palette, j, rgb, fixed ? 0 : clustered ? 0.1 * WEIGHT_FLOOR : WEIGHT_FLOOR, !!clustered);
       }
       const random = mulberry32(seed);
       const assign = new Float32Array(n * anchors);
+      const otherMass = Math.log(Math.exp(3) + count - 1);
       for (let i = 0; i < n; i++) {
         const base = i * anchors;
         for (let k = 0; k < anchors; k++) assign[base + k] = (random() - 0.5) * 0.1;
         const rgb = colors[i];
         if (rgb) assign[base + nearest(hues, rgb)] += 3;
+        // Seed the transparent anchor so the shape starts at its initial opacity.
+        const alpha = alphas?.[i];
+        if (clustered && !opaque && alpha > 0 && alpha < 1) {
+          assign[base + TRANSPARENT] = otherMass + Math.log((1 - alpha) / alpha);
+        }
       }
       // Pre-sample each shape's target color into OKLab, once, for the fidelity
       // regularizer (skipped entirely when it is off).
@@ -229,8 +244,8 @@ export function learnedPaletteStyle({
       }
     },
 
-    harden() {
-      hard = true;
+    harden(on = true) {
+      hard = straightThrough || on;
     },
 
     // The learned palette as rgb triples (for reporting the discovered colors).
@@ -270,6 +285,19 @@ export function learnedPaletteStyle({
           scratch.centroidNum[j * 3 + 2] += w * t2;
           scratch.centroidDen[j] += w;
         }
+      }
+      if (straightThrough) {
+        let argmax = 0;
+        for (let j = 1; j < count; j++) if (a[j] > a[argmax]) argmax = j;
+        const d0 = cot[o], d1 = cot[o + 1], d2 = cot[o + 2];
+        if (!opaque) {
+          const da = ALPHA_MAX * cot[o + 3];
+          grads.assign[colorIndex * anchors + TRANSPARENT] -= da * a[TRANSPARENT] * (1 - a[TRANSPARENT]);
+        }
+        scratch.colorGrad[argmax * 3] += d0;
+        scratch.colorGrad[argmax * 3 + 1] += d1;
+        scratch.colorGrad[argmax * 3 + 2] += d2;
+        return;
       }
       let p0 = 0, p1 = 0, p2 = 0;
       for (let j = 0; j < count; j++) {
@@ -368,6 +396,38 @@ export function learnedPaletteStyle({
       }
     },
   };
+}
+
+// k-means++ then Lloyd iterations over rgb triples; pads with jittered copies when there are fewer points than k.
+function kmeans(points, k, random, iterations = 12, sample = 20000) {
+  if (!points.length) return Array.from({ length: k }, (_, j) => hueColor(j, k));
+  if (points.length > sample) {
+    points = Array.from({ length: sample }, () => points[Math.floor(random() * points.length)]);
+  }
+  const dist2 = (p, q) => (p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2 + (p[2] - q[2]) ** 2;
+  const centers = [points[Math.floor(random() * points.length)].slice()];
+  const best = points.map((p) => dist2(p, centers[0]));
+  while (centers.length < Math.min(k, points.length)) {
+    const total = best.reduce((sum, d) => sum + d, 0);
+    if (total <= 0) break;
+    let r = random() * total, at = 0;
+    while (at < points.length - 1 && (r -= best[at]) > 0) at++;
+    centers.push(points[at].slice());
+    for (let i = 0; i < points.length; i++) best[i] = Math.min(best[i], dist2(points[i], points[at]));
+  }
+  for (let iter = 0; iter < iterations; iter++) {
+    const sums = centers.map(() => [0, 0, 0, 0]);
+    for (const p of points) {
+      const s = sums[nearest(centers, p)];
+      s[0] += p[0]; s[1] += p[1]; s[2] += p[2]; s[3]++;
+    }
+    sums.forEach((s, j) => { if (s[3]) centers[j] = [s[0] / s[3], s[1] / s[3], s[2] / s[3]]; });
+  }
+  while (centers.length < k) {
+    const c = centers[centers.length % Math.max(1, centers.length)];
+    centers.push(c.map((v) => clamp01(v + (random() - 0.5) * 0.02)));
+  }
+  return centers;
 }
 
 // Index of the nearest color in `list` to `rgb` (squared distance).

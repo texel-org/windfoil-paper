@@ -5,13 +5,20 @@ import { OptimizationSession } from '../../js/optimize.js';
 import { buildModel, createInit } from './model.js';
 import { buildLineModel } from '../lines/model.js';
 
-// Dispatch the shape / line model builders behind one signature.
-export function buildFitModel({
-  mode, n, width, height, seed, target = null,
-  background = [1, 1, 1], colorCount = 1, opaque = false, learnBlur = false, lrScale = 1,
-}) {
-  const colorOptions = { colorCount, opaque, learnBlur, blurInit: 7, blurFloor: 1, blurCeiling: 32,
-    ...(opaque && colorCount === 1 ? { raw: { channels: 'rgb', transfer: 'sigmoid', alpha: 1 } } : {}),
+// Dispatch the shape / line model builders behind one signature. With quantizeAfter, a
+// palette fit first trains free colors, then quantizes them (see quantizeFit) at that step.
+export function buildFitModel(options) {
+  if (options.quantizeAfter > 0) {
+    const free = buildFitModel({ ...options, colorCount: 1, quantizeAfter: 0 });
+    return { ...free, quantize: { at: options.quantizeAfter, build: (model) => quantizeFit(model, options) } };
+  }
+  const {
+    mode, n, width, height, seed, target = null,
+    background = [1, 1, 1], colorCount = 1, opaque = false, learnBlur = false, lrScale = 1,
+    straightThrough = false, paletteInit = 'hues',
+  } = options;
+  const colorOptions = { colorCount, opaque, learnBlur, straightThrough, paletteInit, blurInit: 7, blurFloor: 1, blurCeiling: 32,
+    ...(opaque && colorCount === 1 && paletteInit !== 'kmeans' ? { raw: { channels: 'rgb', transfer: 'sigmoid', alpha: 1 } } : {}),
   };
   const built = mode !== 'shape'
     ? buildLineModel({ n, width, height, seed, target, primitive: mode, ...colorOptions })
@@ -24,6 +31,21 @@ export function buildFitModel({
   return built;
 }
 
+// k-means the free fit's shape colors into the palette, snap each shape to its nearest entry
+// (keeping its opacity and geometry), then train with entries locked.
+export function quantizeFit(freeModel, options) {
+  const built = buildFitModel({
+    ...options, quantizeAfter: 0, straightThrough: true, paletteInit: 'kmeans',
+  });
+  const { shapes } = freeModel.decode();
+  const styleParams = built.model.style.init(
+    shapes.map((shape) => shape.color.slice()), shapes.map((shape) => shape.alpha));
+  for (const [name, values] of Object.entries(built.model.params)) {
+    values.set(styleParams[name] ?? freeModel.params[name]);
+  }
+  return built;
+}
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export class Engine {
@@ -31,13 +53,15 @@ export class Engine {
   // settings: (step) => renderer settings ({ s, scale, origin, bg })
   // onFrame:  called after every accepted step and reset so the page can repaint
   // onError:  surfaces a fatal step error
-  constructor(device, { width, height, blend = 'src-over', build, settings, onFrame = null, onError = null }) {
+  // maxSteps: () => step count at which the loop pauses (play resumes past it)
+  constructor(device, { width, height, blend = 'src-over', build, settings, maxSteps = () => Infinity, onFrame = null, onError = null }) {
     this.device = device;
     this.width = width;
     this.height = height;
     this.blend = blend;
     this.build = build;
     this.settings = settings;
+    this.maxSteps = maxSteps;
     this.onFrame = onFrame;
     this.onError = onError;
 
@@ -46,6 +70,7 @@ export class Engine {
     this.model = null;
     this.learningRates = null;
     this.session = null;
+    this.quantize = null;
 
     this.target = null;
     this.background = [1, 1, 1];
@@ -93,13 +118,14 @@ export class Engine {
 
     let nextModel = this.model;
     let nextRates = this.learningRates;
+    let nextQuantize = this.quantize;
     let nextRenderer = this.renderer;
     let nextCapacity = this.capacity;
     let createdRenderer = false;
     const resized = nextRenderer && (nextRenderer.width !== this.width || nextRenderer.height !== this.height);
     const blendChanged = nextRenderer && nextRenderer.blend !== this.blend;
     if (fresh || !nextModel || resized || blendChanged) {
-      ({ model: nextModel, lrs: nextRates } = this.build());
+      ({ model: nextModel, lrs: nextRates, quantize: nextQuantize = null } = this.build());
       const alphaChanged = nextRenderer && nextRenderer.train?.alpha !== nextModel.style.trainsAlpha;
       const blurChanged = nextRenderer && !!nextRenderer.train?.blur !== !!nextModel.params.blur;
       const grow = !nextRenderer || resized || blendChanged || alphaChanged || blurChanged ||
@@ -131,15 +157,10 @@ export class Engine {
 
     this.model = nextModel;
     this.learningRates = nextRates;
+    this.quantize = nextQuantize;
     this.renderer = nextRenderer;
     this.capacity = nextCapacity;
-    this.session = new OptimizationSession({
-      renderer: this.renderer,
-      model: this.model,
-      lrs: this.learningRates,
-      target: currentTarget,
-      settings: this.settings,
-    });
+    this.#startSession(currentTarget);
     if (createdRenderer && previousRenderer && previousRenderer !== this.renderer) {
       this.#retireRenderer(previousRenderer);
     }
@@ -158,15 +179,29 @@ export class Engine {
     this.target = null;
     this.session = null;
     this.model = null;
+    this.quantize = null;
     this.step = 0;
     this.loss = null;
     this.averageMs = 0;
   }
 
-  snapshot(includeShapes = false) {
+  // exported: quantize a still-free palette fit first, so exports always honor the color count.
+  snapshot(includeShapes = false, exported = false) {
     if (!this.model || !this.target) return null;
-    const decoded = this.model.decode();
+    const model = exported && this.quantize ? this.quantize.build(this.model).model : this.model;
+    // Exports snap each shape to one palette color, as the CLI's final output does.
+    model.harden?.(true);
+    let decoded;
+    try {
+      decoded = model.decode();
+    } finally {
+      model.harden?.(false);
+    }
+    const byte = (value) => Math.max(0, Math.min(255, Math.round(value * 255)));
+    const colorsInUse = new Set(decoded.shapes.map(({ color: [r, g, b] }) =>
+      (byte(r) << 16) | (byte(g) << 8) | byte(b))).size;
     return {
+      colorsInUse,
       scene: structuredClone(decoded.scene),
       ...(includeShapes ? { shapes: structuredClone(decoded.shapes) } : {}),
       width: this.width, height: this.height, blend: this.blend, learnBlur: !!this.model.params.blur,
@@ -174,6 +209,16 @@ export class Engine {
       maxShapes: this.model.maxShapes, maxPieces: this.model.maxPieces,
       maxCurves: this.model.maxCurves,
     };
+  }
+
+  #startSession(target) {
+    this.session = new OptimizationSession({
+      renderer: this.renderer,
+      model: this.model,
+      lrs: this.learningRates,
+      target,
+      settings: this.settings,
+    });
   }
 
   #retireRenderer(value) {
@@ -199,6 +244,12 @@ export class Engine {
         if (active !== this.session || ticket !== this.generation) continue;
         this.loss = update.loss;
         this.step++;
+        if (this.quantize && this.step >= this.quantize.at) {
+          ({ model: this.model, lrs: this.learningRates } = this.quantize.build(this.model));
+          this.quantize = null;
+          this.#startSession(this.target);
+        }
+        if (this.step === this.maxSteps()) this.playing = false;
         const elapsed = performance.now() - started;
         this.averageMs = this.averageMs ? this.averageMs * 0.85 + elapsed * 0.15 : elapsed;
         this.onFrame?.(this);

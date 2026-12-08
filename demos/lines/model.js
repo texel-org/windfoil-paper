@@ -36,6 +36,8 @@ export function buildLineModel({
   opaque = false,
   fidelity = 0,
   raw = null,
+  straightThrough = false,
+  paletteInit = 'hues',
   learnBlur = false,
   blurInit = 7,
   blurFloor = 1,
@@ -77,7 +79,7 @@ export function buildLineModel({
     colors.push(sampleColor(target, width, height, x, y, random));
     alphas.push(0.45 + 0.4 * random());
   }
-  const style = selectStyle({ colorCount, palette, opaque, seed, fidelity, raw });
+  const style = selectStyle({ colorCount, palette, opaque, seed, fidelity, raw, straightThrough, paletteInit });
   const styleParams = style.init(colors, alphas);
   const stroke = primitive === 'line' ? rectStroke : roundCapsule;
   // Learnable per-shape blur self-anneals: every stroke starts at the global

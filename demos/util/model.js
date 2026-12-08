@@ -101,6 +101,8 @@ export function selectStyle({
   seed = 1,
   fidelity = 0,
   raw = null,
+  straightThrough = false,
+  paletteInit = "hues",
 } = {}) {
   if (raw) {
     if (palette?.length || colorCount > 1) {
@@ -112,10 +114,10 @@ export function selectStyle({
     if (colorCount > 1) {
       throw new Error('--colors and --color-count are mutually exclusive');
     }
-    return learnedPaletteStyle({ fixedColors: palette, opaque, seed });
+    return learnedPaletteStyle({ fixedColors: palette, opaque, seed, straightThrough });
   }
-  return colorCount > 1
-    ? learnedPaletteStyle({ count: colorCount, opaque, seed, fidelity })
+  return colorCount > 1 || paletteInit === "kmeans"
+    ? learnedPaletteStyle({ count: colorCount, opaque, seed, fidelity, straightThrough, paletteInit })
     : anchorStyle();
 }
 

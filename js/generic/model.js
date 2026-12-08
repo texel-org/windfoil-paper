@@ -44,8 +44,8 @@ export class GenericModel {
     );
   }
 
-  harden() {
-    this.style.harden?.();
+  harden(on = true) {
+    this.style.harden?.(on);
   }
 
   decode() {

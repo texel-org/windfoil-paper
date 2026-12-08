@@ -93,8 +93,8 @@ export function withBackgroundColor(inner, lrs, { width, height, background, lr 
       return { ...innerGrads, bg: bgGrad };
     },
 
-    harden() {
-      inner.harden?.();
+    harden(on = true) {
+      inner.harden?.(on);
     },
 
     // The trained background color (for the final render, SVG, and report).

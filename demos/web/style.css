@@ -53,6 +53,7 @@ section { min-width: 0; }
 canvas { display: block; width: 100%; height: 100%; }
 aside { font-variant-numeric: tabular-nums; }
 aside b { font-weight: 500; }
+aside .end { margin-left: auto; }
 .hint { font-size: 13px; }
 #error { color: #c00; white-space: pre-wrap; }
 #error:empty { display: none; }
